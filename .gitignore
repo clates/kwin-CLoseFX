@@ -1,0 +1,8 @@
+# Local test harness — not part of the shipped effect
+shader-lab/
+
+# Reference material only — not part of this project
+effects/bmw-fire/
+
+# Claude Code session data
+.claude/

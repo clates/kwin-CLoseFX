@@ -119,9 +119,25 @@ var myEffect = {
     }
 };
 
-myEffect.shaderId = effect.addFragmentShader(Effect.ShaderTrait.MapTexture, "myeffect");
+myEffect.shaderId = effect.addFragmentShader(Effect.MapTexture, "myeffect"); // NOT Effect.ShaderTrait.MapTexture — ShaderTrait is NOT a nested object
 myEffect.init();
 ```
+
+**Critical**: use `Effect.ShaderUniform` (not `Effect.Shader`) and animate the uniform
+explicitly with `from`/`to`. `Effect.Shader` loads without error but the uniform stays
+frozen at 0.0 the entire animation (window appears static then snaps closed).
+
+```javascript
+animations: [{
+    type: Effect.ShaderUniform,
+    fragmentShader: myEffect.shaderId,
+    uniform: "animationProgress",
+    from: 0.0,
+    to: 1.0,
+}]
+```
+
+Source: https://github.com/Schneegans/Burn-My-Windows (kwin/main.js.in)
 
 Key signals available:
 - `effects.windowClosed` — window is being closed
@@ -137,10 +153,35 @@ if (!effects.animationsSupported) return;
 
 ---
 
+## Shader API (confirmed working, KWin 6.7.1)
+
+Source: https://develop.kde.org/docs/plasma/kwin/api/
+Shader support MR: https://invent.kde.org/plasma/kwin/-/merge_requests/2227
+
+**ShaderTrait constants** live directly on `Effect` — NOT nested under `Effect.ShaderTrait`:
+
+| Constant | Purpose |
+|----------|---------|
+| `Effect.MapTexture` | Sample the window texture — use this for wipe/dissolve shaders |
+| `Effect.UniformColor` | Solid color |
+| `Effect.Modulate` | Multiply by color |
+| `Effect.AdjustSaturation` | Saturation control |
+
+**Critical pitfall**: `Effect.ShaderTrait.MapTexture` throws `Cannot read property 'MapTexture' of undefined`
+and causes a silent load failure. Always use `Effect.MapTexture`.
+
+**setUniform** — update a shader uniform at runtime:
+```javascript
+effect.setUniform(shaderId, "myParam", 0.5);               // float
+effect.setUniform(shaderId, "myColor", [1.0, 0.0, 0.0, 1.0]); // vec4 as array
+```
+
+---
+
 ## Shader uniforms (auto-provided by KWin)
 
 ```glsl
-uniform sampler2D sampler;       // the window texture
+uniform sampler2D sampler;       // the window texture (PREMULTIPLIED alpha — see below)
 uniform float animationProgress; // 0.0 (start) → 1.0 (end)
 ```
 
@@ -155,36 +196,87 @@ https://invent.kde.org/plasma/kwin/-/blob/master/src/libkwineffects/kwinanimatio
 
 ---
 
-## Fragment shader template (core profile, .frag + _core.frag)
+## CRITICAL: Premultiplied alpha — window texture and compositor blending
+
+**KWin's compositor uses premultiplied alpha blending** (`GL_ONE, GL_ONE_MINUS_SRC_ALPHA`).
+The window texture provided via `sampler` is also **premultiplied** — `color.rgb` already
+has alpha baked in (`rgb_stored = rgb_linear * alpha`).
+
+### What this means for shaders
+
+**Passing through unchanged** — just output `color` as-is:
+```glsl
+fragColor = color;  // correct: premultiplied RGBA passed through unchanged
+```
+
+**Erasing a pixel completely** — zero ALL four channels, not just alpha:
+```glsl
+// WRONG — leaves premultiplied RGB bleeding into the composite even with alpha=0:
+fragColor = vec4(color.rgb, 0.0);
+
+// CORRECT — all zeros means no contribution to the blend:
+fragColor = vec4(0.0);
+```
+
+**Why vec4(color.rgb, 0.0) is wrong**: with premultiplied blending the formula is
+`output = src.rgb + dst.rgb * (1 - src.a)`. When `src.a = 0` but `src.rgb` is non-zero,
+`src.rgb` still adds directly to the output — visible as a faint "ghost" of the window
+lingering after the animation should have finished.
+
+**Fading/dissolving** — scale all four channels together:
+```glsl
+fragColor = color * (1.0 - animationProgress);  // correct fade
+// NOT: vec4(color.rgb, color.a * (1.0 - animationProgress))  // leaves RGB unscaled
+```
+
+**Working in straight alpha** (e.g. if you need to do colour math) — un-premultiply on
+read, re-premultiply on write. This is what Burn My Windows does:
+```glsl
+// Read
+vec4 c = texture(sampler, texcoord0);
+if (c.a > 0.0) c.rgb /= c.a;   // un-premultiply → straight alpha
+
+// ... manipulate c in straight-alpha space ...
+
+// Write
+fragColor = vec4(c.rgb * c.a, c.a);  // re-premultiply before output
+```
+
+### Texture coordinate convention
+
+`texcoord0.y = 0` is at the **bottom** of the window (standard OpenGL). If your shader
+uses y to compute geometry (e.g. a wipe direction), remember:
+- top-right corner = `(1.0, 1.0)`
+- bottom-left corner = `(0.0, 0.0)`
+
+The test harness vertex shader has `y=0` at the **top** (canvas convention), so if you
+flip y in geometric calculations (`float y = 1.0 - texcoord0.y;`), `adaptKWinCompat()`
+in `shader-lab/test-harness.html` must apply the same flip so previews match KWin.
+
+---
+
+## Fragment shader template (core profile)
+
+Only ship `_core.frag` (GLSL 1.40). KWin always loads the `_core` variant on modern
+OpenGL (every system running KDE Plasma 6). The compat `.frag` (GLSL 1.10) is a fallback
+for OpenGL 2.x hardware that doesn't exist in practice — don't bother maintaining it.
 
 `_core.frag` (GLSL 1.40):
 ```glsl
 #version 140
 
-uniform sampler2D sampler;
-uniform float animationProgress;
+uniform sampler2D sampler;       // premultiplied RGBA window texture
+uniform float uProgress;         // 0.0 → 1.0  (use Effect.ShaderUniform in main.js)
 
-in vec2 texCoord;
+in  vec2 texcoord0;              // y=0 at bottom (OpenGL convention)
 out vec4 fragColor;
 
 void main() {
-    vec4 color = texture(sampler, texCoord);
-    // manipulate color based on animationProgress and texCoord
-    fragColor = color;
-}
-```
+    vec4 color = texture(sampler, texcoord0);
 
-`.frag` (GLSL 1.10, compatibility):
-```glsl
-uniform sampler2D sampler;
-uniform float animationProgress;
-
-varying vec2 texCoord;
-
-void main() {
-    vec4 color = texture2D(sampler, texCoord);
-    // same logic
-    gl_FragColor = color;
+    // Example: hard wipe — erase left half, keep right half
+    bool erased = texcoord0.x < uProgress;
+    fragColor = erased ? vec4(0.0) : color;  // vec4(0.0) zeroes all channels
 }
 ```
 
@@ -208,9 +300,10 @@ qdbus6 org.kde.KWin /KWin reconfigure
 
 # Reload after editing code/shaders (copy first, then reload — skips metadata re-scan)
 # Only use this when metadata.json has NOT changed
+# NOTE: D-Bus object is /Effects, NOT /KWin — /KWin does not expose these methods
 cp -r ./my-effect ~/.local/share/kwin/effects/
-qdbus6 org.kde.KWin /KWin unloadEffect my-effect
-qdbus6 org.kde.KWin /KWin loadEffect my-effect
+qdbus6 org.kde.KWin /Effects org.kde.kwin.Effects.unloadEffect my-effect
+qdbus6 org.kde.KWin /Effects org.kde.kwin.Effects.loadEffect my-effect
 
 # If metadata.json changed, use install.sh instead (copies + full reconfigure)
 
